@@ -1,0 +1,36 @@
+[Unit]
+Description=ZED Multi-Camera Network Streamer (Sender)
+Documentation=https://www.stereolabs.com/developers/
+# Wait for all USB/PCIe devices to be fully enumerated before starting
+After=network.target systemd-udev-settle.service
+Wants=systemd-udev-settle.service
+
+[Service]
+Type=simple
+User=user
+Group=user
+
+# Path to the compiled sender binary
+ExecStart=/home/user/Documents/zed-streamer/sender/build/zed_sender
+
+# Working directory (point clouds and logs written here if needed)
+WorkingDirectory=/home/user/Documents/zed-streamer
+
+# Give cameras extra time to enumerate after boot (ZED X over USB3 needs it)
+ExecStartPre=/bin/sleep 5
+
+# Restart automatically if the process crashes
+Restart=on-failure
+RestartSec=10
+
+# Log stdout/stderr to journald (view with: journalctl -u zed-sender -f)
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=zed-sender
+
+# Environment — ensure CUDA libraries are visible
+Environment="PATH=/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+Environment="LD_LIBRARY_PATH=/usr/local/zed/lib:/usr/local/cuda/lib64"
+
+[Install]
+WantedBy=multi-user.target
