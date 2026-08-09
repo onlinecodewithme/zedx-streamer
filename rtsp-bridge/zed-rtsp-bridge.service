@@ -11,7 +11,7 @@ User=root
 # Replace 192.168.1.110 with your Jetson/sender IP address.
 # Add/remove endpoints to match the number of cameras.
 ExecStart=/usr/local/bin/zed_rtsp_bridge \
-    --rtsp-port 8554 \
+    --rtsp-port 8555 \
     --bitrate 4000 \
     --fps 30 \
     192.168.1.110:30000 \

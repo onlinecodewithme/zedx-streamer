@@ -227,8 +227,16 @@ journalctl -u zed-rtsp-bridge -f
 4. **Encodes** to H.264 via hardware (NVENC) or software (x264) encoder
 5. **Serves** via `gst-rtsp-server` — standard RTSP that any client can consume
 
-The pipeline is **lazy**: encoding only runs when at least one RTSP client is connected.
-When no clients are connected, frames are grabbed (to keep the ZED connection alive) but discarded — zero encoding overhead.
+The pipeline is **lazy end to end**: each camera only connects to the ZED sender
+when the first RTSP client requests its mount, and disconnects entirely — no
+grabbing, no network traffic from the sender — once the last client for that
+mount leaves. A `--rtsp-port` with 4 camera endpoints registered but nobody
+watching costs zero bandwidth; connecting to one mount costs bandwidth for that
+one camera only, never the other three.
+
+Expect a short delay (typically well under a second — a ZED SDK stream handshake)
+between a client requesting a mount and video actually arriving, since that is
+when the connection to the sender is made.
 
 ## Coexistence with Other ZED Applications
 

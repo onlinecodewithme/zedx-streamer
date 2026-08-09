@@ -79,8 +79,14 @@ struct CameraStream
     int          sender_port{0};
     std::string  mount_point;      // "/cam0"
 
-    // ZED
-    sl::Camera   zed;
+    // ZED — connected lazily on the first RTSP client, closed on the last.
+    // conn_mtx guards open/close/thread lifecycle; it is distinct from gst_mtx
+    // (which guards only `appsrc`) because connect/disconnect must never race
+    // with each other even though they touch appsrc too.
+    sl::Camera        zed;
+    std::mutex        conn_mtx;
+    bool              connected{false};
+    std::atomic<bool> stop_requested{false};
     std::thread  grab_thread;
     int          width{0};
     int          height{0};
@@ -96,9 +102,44 @@ struct CameraStream
 // ─────────────────────────────────────────────────────────────
 // Detect best available H.264 encoder element
 // ─────────────────────────────────────────────────────────────
+
+// The element existing isn't enough — nvh264enc/nvv4l2h264enc can be present
+// but fail to actually negotiate on this GPU/driver combo (e.g. a very new
+// GPU whose NVENC generation the installed nvcodec plugin doesn't recognize).
+// Run a tiny real pipeline through PAUSED and watch the bus for an error to
+// confirm the encoder actually works before trusting it.
+static bool encoderWorks(const std::string& name)
+{
+    std::string desc = "videotestsrc num-buffers=1 ! video/x-raw,format=I420,width=64,height=64 "
+                        "! " + name + " ! fakesink";
+    GError* err = nullptr;
+    GstElement* pipeline = gst_parse_launch(desc.c_str(), &err);
+    if (!pipeline || err)
+    {
+        if (err) g_error_free(err);
+        if (pipeline) gst_object_unref(pipeline);
+        return false;
+    }
+
+    bool ok = true;
+    GstBus* bus = gst_pipeline_get_bus(GST_PIPELINE(pipeline));
+    gst_element_set_state(pipeline, GST_STATE_PAUSED);
+    GstMessage* msg = gst_bus_timed_pop_filtered(
+        bus, 3 * GST_SECOND,
+        static_cast<GstMessageType>(GST_MESSAGE_ASYNC_DONE | GST_MESSAGE_ERROR));
+    if (!msg || GST_MESSAGE_TYPE(msg) == GST_MESSAGE_ERROR)
+        ok = false;
+    if (msg) gst_message_unref(msg);
+
+    gst_element_set_state(pipeline, GST_STATE_NULL);
+    gst_object_unref(bus);
+    gst_object_unref(pipeline);
+    return ok;
+}
+
 static std::string detectEncoder()
 {
-    // Prefer NVIDIA hardware encoder (desktop GPU)
+    // Prefer NVIDIA hardware encoder (desktop GPU), but only if it actually works.
     const char* candidates[] = {
         "nvh264enc",          // gst-plugins-bad / nvcodec (desktop NVIDIA)
         "nvv4l2h264enc",      // Jetson V4L2 hardware encoder
@@ -106,7 +147,11 @@ static std::string detectEncoder()
     for (auto name : candidates)
     {
         GstElementFactory* f = gst_element_factory_find(name);
-        if (f) { gst_object_unref(f); return name; }
+        if (!f) continue;
+        gst_object_unref(f);
+        if (encoderWorks(name)) return name;
+        log(std::string("CAM: ") + name + " element found but failed a functional test "
+            "(unsupported on this GPU/driver) — skipping.");
     }
     // Fallback: software encoder
     GstElementFactory* f = gst_element_factory_find("x264enc");
@@ -141,7 +186,7 @@ static void grabLoop(CameraStream& cam)
 
     log("CAM[" + std::to_string(cam.index) + "] Grab loop started");
 
-    while (!g_exit)
+    while (!g_exit && !cam.stop_requested)
     {
         sl::ERROR_CODE ec = cam.zed.grab(rtp);
         if (ec == sl::ERROR_CODE::SUCCESS)
@@ -187,19 +232,83 @@ static void grabLoop(CameraStream& cam)
 }
 
 // ─────────────────────────────────────────────────────────────
+// ZED connection lifecycle — connect on first RTSP client, disconnect on
+// last. Idempotent and safe to call from shutdown as well as from the
+// media-configure/unprepared signals: `connected` makes a second connect
+// or disconnect on an already-(dis)connected camera a no-op.
+// ─────────────────────────────────────────────────────────────
+static bool connectCamera(CameraStream& cam)
+{
+    std::lock_guard<std::mutex> lk(cam.conn_mtx);
+    if (cam.connected) return true;
+
+    sl::InitParameters ip_params;
+    ip_params.input.setFromStream(cam.sender_ip.c_str(), static_cast<unsigned short>(cam.sender_port));
+    ip_params.depth_mode  = sl::DEPTH_MODE::NONE;  // no depth needed for re-streaming
+    ip_params.sdk_verbose = false;
+
+    log("CAM[" + std::to_string(cam.index) + "] Client requested this stream — connecting to "
+        + cam.sender_ip + ":" + std::to_string(cam.sender_port) + " ...");
+
+    sl::ERROR_CODE ec = cam.zed.open(ip_params);
+    if (ec != sl::ERROR_CODE::SUCCESS)
+    {
+        log("CAM[" + std::to_string(cam.index) + "] FAILED to connect: "
+            + std::string(sl::toString(ec).c_str()));
+        return false;
+    }
+
+    auto info  = cam.zed.getCameraInformation();
+    cam.width  = info.camera_configuration.resolution.width;
+    cam.height = info.camera_configuration.resolution.height;
+
+    cam.frames_grabbed  = 0;
+    cam.frames_pushed   = 0;
+    cam.stop_requested  = false;
+    cam.grab_thread     = std::thread(grabLoop, std::ref(cam));
+    cam.connected        = true;
+
+    log("CAM[" + std::to_string(cam.index) + "] Connected — "
+        + std::to_string(cam.width) + "x" + std::to_string(cam.height));
+    return true;
+}
+
+// Stops receiving from the sender entirely — not just the encode/push side —
+// so an unwatched camera costs zero network bandwidth, not just zero CPU.
+static void disconnectCamera(CameraStream& cam)
+{
+    std::lock_guard<std::mutex> lk(cam.conn_mtx);
+    if (!cam.connected) return;
+
+    cam.stop_requested = true;
+    if (cam.grab_thread.joinable())
+        cam.grab_thread.join();
+    cam.zed.close();
+    cam.connected = false;
+
+    log("CAM[" + std::to_string(cam.index) + "] No clients remaining — disconnected from sender");
+}
+
+// ─────────────────────────────────────────────────────────────
 // GStreamer RTSP callbacks
 // ─────────────────────────────────────────────────────────────
 
 // Called when the shared media pipeline is destroyed (all clients disconnected)
 static void onMediaUnprepared(GstRTSPMedia* /*media*/, CameraStream* cam)
 {
-    std::lock_guard<std::mutex> lk(cam->gst_mtx);
-    if (cam->appsrc)
     {
-        gst_object_unref(cam->appsrc);
-        cam->appsrc = nullptr;
+        std::lock_guard<std::mutex> lk(cam->gst_mtx);
+        if (cam->appsrc)
+        {
+            gst_object_unref(cam->appsrc);
+            cam->appsrc = nullptr;
+        }
+        cam->pts = 0;
     }
-    cam->pts = 0;
+    // Drop the ZED connection itself, not just the GStreamer push target —
+    // this is what makes an unwatched camera stop consuming network bandwidth
+    // instead of just stopping mid-pipeline.
+    disconnectCamera(*cam);
     log("CAM[" + std::to_string(cam->index) + "] RTSP pipeline unprepared (no clients)");
 }
 
@@ -208,6 +317,14 @@ static void onMediaConfigure(GstRTSPMediaFactory* /*factory*/,
                              GstRTSPMedia* media,
                              CameraStream* cam)
 {
+    if (!connectCamera(*cam))
+    {
+        // Leave appsrc unset: the client gets an empty/stalled stream rather
+        // than a crash. connectCamera already logged why.
+        log("CAM[" + std::to_string(cam->index) + "] Serving no data — sender unreachable");
+        return;
+    }
+
     GstElement* element = gst_rtsp_media_get_element(media);
     GstElement* appsrc  = gst_bin_get_by_name_recurse_up(GST_BIN(element), "src");
 
@@ -344,7 +461,10 @@ int main(int argc, char** argv)
     log("Encoder: " + encoder);
     std::string enc_pipeline = encoderPipeline(encoder, g_bitrate);
 
-    // ── Open ZED streams ─────────────────────────────────────
+    // ── Register camera mounts (no ZED connection yet) ───────
+    // Connecting happens on demand in connectCamera(), the first time a client
+    // requests a given mount — see onMediaConfigure below. Registering the
+    // mount here only makes the URL requestable; it does not touch the sender.
     std::vector<std::unique_ptr<CameraStream>> cameras;
 
     for (int i = 0; i < static_cast<int>(endpoints.size()); ++i)
@@ -363,35 +483,15 @@ int main(int argc, char** argv)
         cam->sender_port = port;
         cam->mount_point = "/cam" + std::to_string(i);
 
-        sl::InitParameters ip_params;
-        ip_params.input.setFromStream(ip.c_str(), static_cast<unsigned short>(port));
-        ip_params.depth_mode  = sl::DEPTH_MODE::NONE;  // no depth needed for re-streaming
-        ip_params.sdk_verbose = false;
-
-        log("CAM[" + std::to_string(i) + "] Connecting to " + ip + ":" + std::to_string(port) + " ...");
-
-        sl::ERROR_CODE ec = cam->zed.open(ip_params);
-        if (ec != sl::ERROR_CODE::SUCCESS)
-        {
-            log("CAM[" + std::to_string(i) + "] FAILED to connect: "
-                + std::string(sl::toString(ec).c_str()));
-            continue;
-        }
-
-        auto info = cam->zed.getCameraInformation();
-        cam->width  = info.camera_configuration.resolution.width;
-        cam->height = info.camera_configuration.resolution.height;
-
-        log("CAM[" + std::to_string(i) + "] Connected — "
-            + std::to_string(cam->width) + "x" + std::to_string(cam->height)
-            + "  mount:" + cam->mount_point);
+        log("CAM[" + std::to_string(i) + "] Registered mount " + cam->mount_point
+            + " -> " + ip + ":" + std::to_string(port) + " (connects on first client)");
 
         cameras.push_back(std::move(cam));
     }
 
     if (cameras.empty())
     {
-        log("ERROR: Could not connect to any ZED sender. Exiting.");
+        log("ERROR: No valid ZED sender endpoints given. Exiting.");
         return 1;
     }
 
@@ -435,13 +535,9 @@ int main(int argc, char** argv)
     }
 
     log("RTSP server listening on port " + std::to_string(g_rtsp_port));
-    log("Stream URLs:");
+    log("Stream URLs (each connects to the sender only once requested):");
     for (const auto& cam : cameras)
         log("  rtsp://<this-host>:" + std::to_string(g_rtsp_port) + cam->mount_point);
-
-    // ── Start grab threads ───────────────────────────────────
-    for (auto& cam : cameras)
-        cam->grab_thread = std::thread(grabLoop, std::ref(*cam));
 
     // ── GLib main loop ───────────────────────────────────────
     g_loop = g_main_loop_new(nullptr, FALSE);
@@ -449,19 +545,16 @@ int main(int argc, char** argv)
     // Periodic status printer (every 10 s)
     g_timeout_add_seconds(10, onStatusTimeout, &cameras);
 
-    log(std::to_string(cameras.size()) + " camera(s) bridging. Press Ctrl+C to stop.");
+    log(std::to_string(cameras.size()) + " camera mount(s) registered, 0 connected. Press Ctrl+C to stop.");
     g_main_loop_run(g_loop);
 
     // ── Shutdown ─────────────────────────────────────────────
     log("Shutdown requested...");
     g_exit = true;
 
+    // disconnectCamera is a no-op for any camera nobody ever watched.
     for (auto& cam : cameras)
-    {
-        if (cam->grab_thread.joinable())
-            cam->grab_thread.join();
-        cam->zed.close();
-    }
+        disconnectCamera(*cam);
 
     g_main_loop_unref(g_loop);
     g_source_remove(server_id);

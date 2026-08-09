@@ -1,0 +1,35 @@
+[16:24:01] === ZED → RTSP Bridge ===
+[16:24:02] CAM: nvh264enc element found but failed a functional test (unsupported on this GPU/driver) — skipping.
+[16:24:02] Encoder: x264enc
+[16:24:02] CAM[0] Registered mount /cam0 -> 192.168.1.110:30000 (connects on first client)
+[16:24:02] CAM[1] Registered mount /cam1 -> 192.168.1.110:30002 (connects on first client)
+[16:24:02] CAM[2] Registered mount /cam2 -> 192.168.1.110:30004 (connects on first client)
+[16:24:02] CAM[3] Registered mount /cam3 -> 192.168.1.110:30006 (connects on first client)
+[16:24:02] CAM[0] RTSP mount: /cam0  pipeline: x264enc tune=zerolatency speed-preset=ultrafast bitrate=4000
+[16:24:02] CAM[1] RTSP mount: /cam1  pipeline: x264enc tune=zerolatency speed-preset=ultrafast bitrate=4000
+[16:24:02] CAM[2] RTSP mount: /cam2  pipeline: x264enc tune=zerolatency speed-preset=ultrafast bitrate=4000
+[16:24:02] CAM[3] RTSP mount: /cam3  pipeline: x264enc tune=zerolatency speed-preset=ultrafast bitrate=4000
+[16:24:02] RTSP server listening on port 8555
+[16:24:02] Stream URLs (each connects to the sender only once requested):
+[16:24:02]   rtsp://<this-host>:8555/cam0
+[16:24:02]   rtsp://<this-host>:8555/cam1
+[16:24:02]   rtsp://<this-host>:8555/cam2
+[16:24:02]   rtsp://<this-host>:8555/cam3
+[16:24:02] 4 camera mount(s) registered, 0 connected. Press Ctrl+C to stop.
+[16:24:12] STATUS | CAM0(grabbed=0 pushed=0 clients=no) | CAM1(grabbed=0 pushed=0 clients=no) | CAM2(grabbed=0 pushed=0 clients=no) | CAM3(grabbed=0 pushed=0 clients=no) |
+[16:24:15] CAM[1] Client requested this stream — connecting to 192.168.1.110:30002 ...
+[16:24:16] CAM[1] Connected — 1920x1200
+[16:24:16] CAM[1] Grab loop started
+[16:24:16] CAM[1] RTSP pipeline prepared — clients can connect
+[16:24:22] STATUS | CAM0(grabbed=0 pushed=0 clients=no) | CAM1(grabbed=184 pushed=184 clients=yes) | CAM2(grabbed=0 pushed=0 clients=no) | CAM3(grabbed=0 pushed=0 clients=no) |
+[16:24:32] STATUS | CAM0(grabbed=0 pushed=0 clients=no) | CAM1(grabbed=477 pushed=477 clients=yes) | CAM2(grabbed=0 pushed=0 clients=no) | CAM3(grabbed=0 pushed=0 clients=no) |
+[16:24:42] STATUS | CAM0(grabbed=0 pushed=0 clients=no) | CAM1(grabbed=762 pushed=762 clients=yes) | CAM2(grabbed=0 pushed=0 clients=no) | CAM3(grabbed=0 pushed=0 clients=no) |
+[16:24:45] CAM[1] Grab loop ended — grabbed:848 pushed:847
+[16:24:45] CAM[1] No clients remaining — disconnected from sender
+[16:24:45] CAM[1] RTSP pipeline unprepared (no clients)
+[16:24:52] STATUS | CAM0(grabbed=0 pushed=0 clients=no) | CAM1(grabbed=848 pushed=847 clients=no) | CAM2(grabbed=0 pushed=0 clients=no) | CAM3(grabbed=0 pushed=0 clients=no) |
+[16:25:02] STATUS | CAM0(grabbed=0 pushed=0 clients=no) | CAM1(grabbed=848 pushed=847 clients=no) | CAM2(grabbed=0 pushed=0 clients=no) | CAM3(grabbed=0 pushed=0 clients=no) |
+[16:25:12] STATUS | CAM0(grabbed=0 pushed=0 clients=no) | CAM1(grabbed=848 pushed=847 clients=no) | CAM2(grabbed=0 pushed=0 clients=no) | CAM3(grabbed=0 pushed=0 clients=no) |
+[16:25:22] STATUS | CAM0(grabbed=0 pushed=0 clients=no) | CAM1(grabbed=848 pushed=847 clients=no) | CAM2(grabbed=0 pushed=0 clients=no) | CAM3(grabbed=0 pushed=0 clients=no) |
+[16:25:32] STATUS | CAM0(grabbed=0 pushed=0 clients=no) | CAM1(grabbed=848 pushed=847 clients=no) | CAM2(grabbed=0 pushed=0 clients=no) | CAM3(grabbed=0 pushed=0 clients=no) |
+[16:25:42] STATUS | CAM0(grabbed=0 pushed=0 clients=no) | CAM1(grabbed=848 pushed=847 clients=no) | CAM2(grabbed=0 pushed=0 clients=no) | CAM3(grabbed=0 pushed=0 clients=no) |
