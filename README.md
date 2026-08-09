@@ -8,13 +8,14 @@
 5. [Sender](#5-sender)
 6. [Receiver — Headless (SSH)](#6-receiver--headless-ssh)
 7. [Receiver — Display (OpenCV)](#7-receiver--display-opencv)
-8. [System Service (Auto-start)](#8-system-service-auto-start)
-9. [Network Setup & Firewall](#9-network-setup--firewall)
-10. [Deploying on NVIDIA Thor](#10-deploying-on-nvidia-thor)
-11. [Performance Tuning](#11-performance-tuning)
-12. [Troubleshooting](#12-troubleshooting)
-13. [Configuration Reference](#13-configuration-reference)
-14. [Data Output Reference](#14-data-output-reference)
+8. [RTSP Bridge](#8-rtsp-bridge)
+9. [System Service (Auto-start)](#9-system-service-auto-start)
+10. [Network Setup & Firewall](#10-network-setup--firewall)
+11. [Deploying on NVIDIA Thor](#11-deploying-on-nvidia-thor)
+12. [Performance Tuning](#12-performance-tuning)
+13. [Troubleshooting](#13-troubleshooting)
+14. [Configuration Reference](#14-configuration-reference)
+15. [Data Output Reference](#15-data-output-reference)
 
 ---
 
@@ -76,7 +77,7 @@ RECEIVER (NVIDIA Thor / workstation)
 ```
 zed-streamer/
 ├── build.sh                        ← One-shot build script (sender + receiver)
-├── zed-sender.service              ← systemd auto-start service
+├── zed-sender.service              ← systemd auto-start service (sender)
 ├── DOCS.md                         ← This documentation
 ├── README.md                       ← Quick-start reference
 │
@@ -84,11 +85,17 @@ zed-streamer/
 │   ├── CMakeLists.txt
 │   └── src/main.cpp                ← Sender: opens all cameras, streams H.265
 │
-└── receiver/
+├── receiver/
+│   ├── CMakeLists.txt
+│   └── src/
+│       ├── main.cpp                ← Display receiver (OpenCV mosaic window)
+│       └── main_headless.cpp       ← Headless receiver (SSH / terminal stats table)
+│
+└── rtsp-bridge/
     ├── CMakeLists.txt
-    └── src/
-        ├── main.cpp                ← Display receiver (OpenCV mosaic window)
-        └── main_headless.cpp       ← Headless receiver (SSH / terminal stats table)
+    ├── README.md                   ← Dedicated RTSP bridge documentation
+    ├── zed-rtsp-bridge.service     ← systemd auto-start service (RTSP bridge)
+    └── src/main.cpp                ← Receives ZED streams → re-publishes as RTSP/H.264
 ```
 
 **Built binaries:**
@@ -96,6 +103,7 @@ zed-streamer/
 sender/build/zed_sender
 receiver/build/zed_receiver
 receiver/build/zed_receiver_headless
+rtsp-bridge/build/zed_rtsp_bridge
 ```
 
 ---
@@ -258,7 +266,27 @@ Each camera occupies one row: left image | depth (or right image).
 
 ---
 
-## 8. System Service (Auto-start)
+## 8. RTSP Bridge
+
+The RTSP bridge is a lightweight C++ service that runs on the **workstation** and re-publishes ZED SDK streams as standard **RTSP/H.264** — viewable by any RTSP client (VLC, FFmpeg, GStreamer, OBS, Python/OpenCV) without the ZED SDK.
+
+```bash
+# Build on workstation (requires ZED SDK + GStreamer)
+cd rtsp-bridge && mkdir -p build && cd build
+cmake .. -DCMAKE_BUILD_TYPE=Release && make -j$(nproc)
+
+# Run
+./zed_rtsp_bridge 192.168.1.110:30000 192.168.1.110:30002 192.168.1.110:30004 192.168.1.110:30006
+
+# View with VLC
+vlc rtsp://workstation-ip:8554/cam0
+```
+
+👉 See [`rtsp-bridge/README.md`](rtsp-bridge/README.md) for full setup, prerequisites, and usage guide.
+
+---
+
+## 9. System Service (Auto-start)
 
 ### Install
 

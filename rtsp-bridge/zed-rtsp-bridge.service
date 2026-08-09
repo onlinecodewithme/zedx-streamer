@@ -1,0 +1,34 @@
+[Unit]
+Description=ZED to RTSP Bridge — re-streams ZED cameras as standard RTSP/H.264
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+
+# ── Edit these to match your setup ──────────────────────────────
+# Replace 192.168.1.110 with your Jetson/sender IP address.
+# Add/remove endpoints to match the number of cameras.
+ExecStart=/usr/local/bin/zed_rtsp_bridge \
+    --rtsp-port 8554 \
+    --bitrate 4000 \
+    --fps 30 \
+    192.168.1.110:30000 \
+    192.168.1.110:30002 \
+    192.168.1.110:30004 \
+    192.168.1.110:30006
+
+Restart=on-failure
+RestartSec=5
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=zed-rtsp-bridge
+
+# Environment
+Environment="LD_LIBRARY_PATH=/usr/local/zed/lib:/usr/local/cuda/lib64"
+
+[Install]
+WantedBy=multi-user.target

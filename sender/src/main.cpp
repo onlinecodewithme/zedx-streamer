@@ -34,7 +34,8 @@ static constexpr int    STREAM_BITRATE   = 8000;   // kbps per camera  (increase
 static constexpr int    STREAM_CHUNK     = 16384;  // UDP chunk size in bytes
 static constexpr sl::STREAMING_CODEC CODEC = sl::STREAMING_CODEC::H265;
 // Resolution: AUTO lets the SDK pick the native ZED X resolution (HD1200 @ 30fps)
-// Change to sl::RESOLUTION::HD720 etc. if you need lower bandwidth.
+// DO NOT USE SVGA on ZED X for 4 cameras — it forces NvVIC hardware downscaling
+// which exhausts the Jetson's pinned memory pool and causes "failed to unpin memory" errors.
 static constexpr sl::RESOLUTION RESOLUTION = sl::RESOLUTION::AUTO;
 
 // ─────────────────────────────────────────────────────────────
@@ -236,6 +237,8 @@ int main(int argc, char** argv)
         if (openAndStream(*ctx))
         {
             cameras.push_back(std::move(ctx));
+            // Give Jetson NvVIC/CMA allocator time to settle before hitting it again
+            std::this_thread::sleep_for(std::chrono::seconds(3));
         }
     }
 
