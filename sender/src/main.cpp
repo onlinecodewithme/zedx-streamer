@@ -22,6 +22,15 @@
 #include <iomanip>
 #include <sstream>
 #include <mutex>
+#include <algorithm>
+#include <memory>
+#include <cstring>
+#include <cstdlib>
+#include <cstddef>
+
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 #include <sl/Camera.hpp>
 
@@ -39,11 +48,59 @@ static constexpr sl::STREAMING_CODEC CODEC = sl::STREAMING_CODEC::H265;
 static constexpr sl::RESOLUTION RESOLUTION = sl::RESOLUTION::AUTO;
 
 // ─────────────────────────────────────────────────────────────
+// Resilience tuning — startup retry + per-camera auto-reconnect
+// ─────────────────────────────────────────────────────────────
+static constexpr int OPEN_MAX_ATTEMPTS        = 5;     // startup open attempts per camera
+static constexpr int OPEN_RETRY_DELAY_S       = 3;     // wait between startup attempts
+static constexpr int GRAB_ERROR_GRACE_S       = 10;    // let the SDK self-recover this long before we tear the camera down
+static constexpr int RECONNECT_BACKOFF_MS     = 500;   // first wait before a reopen attempt
+static constexpr int RECONNECT_BACKOFF_MAX_MS = 8000;  // cap for exponential backoff
+// A camera thread that makes no progress at all for this long is stuck inside
+// the SDK (grab()/open() blocked). A thread can't be killed safely, so the
+// whole process exits and systemd restarts it cleanly.
+static constexpr int HANG_TIMEOUT_S           = 45;
+
+// ─────────────────────────────────────────────────────────────
 // Global shutdown flag
 // ─────────────────────────────────────────────────────────────
 static std::atomic<bool> g_exit{false};
 
-static void sigHandler(int) { g_exit = true; }
+static void sigHandler(int)
+{
+    // Second Ctrl+C / SIGTERM while shutdown is stuck → leave immediately
+    if (g_exit) _exit(EXIT_FAILURE);
+    g_exit = true;
+}
+
+// ─────────────────────────────────────────────────────────────
+// systemd notify (watchdog keep-alive) — minimal sd_notify() without
+// libsystemd. No-op when not started by systemd with NOTIFY_SOCKET set.
+// ─────────────────────────────────────────────────────────────
+static void sdNotify(const char* msg)
+{
+    const char* path = std::getenv("NOTIFY_SOCKET");
+    if (!path || !*path) return;
+
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    size_t len = std::strlen(path);
+    if (len >= sizeof(addr.sun_path)) return;
+    std::memcpy(addr.sun_path, path, len);
+    if (addr.sun_path[0] == '@') addr.sun_path[0] = '\0';  // abstract socket
+
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return;
+    sendto(fd, msg, std::strlen(msg), MSG_NOSIGNAL,
+           reinterpret_cast<sockaddr*>(&addr),
+           static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + len));
+    close(fd);
+}
+
+static int64_t nowMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 // ─────────────────────────────────────────────────────────────
 // Logging helper
@@ -69,9 +126,15 @@ struct CameraCtx
     sl::Camera       zed;
     std::thread      thread;
     std::atomic<bool> running{false};
-    uint64_t         frames_grabbed{0};
-    uint64_t         frames_dropped{0};
+    std::atomic<bool> reconnecting{false};
+    std::atomic<uint64_t> frames_grabbed{0};
+    std::atomic<uint64_t> frames_dropped{0};
+    std::atomic<uint64_t> reconnects{0};
+    bool             opened{false};       // camera open when the grab thread starts
+    std::atomic<int64_t> heartbeat_ms{0}; // last time the grab thread made progress
 };
+
+static void touch(CameraCtx& ctx) { ctx.heartbeat_ms = nowMs(); }
 
 // ─────────────────────────────────────────────────────────────
 // Open a single camera and enable streaming
@@ -84,6 +147,10 @@ static bool openAndStream(CameraCtx& ctx)
     ip.camera_fps         = CAMERA_FPS;
     ip.depth_mode         = sl::DEPTH_MODE::NONE;   // no depth on sender — saves compute
     ip.sdk_verbose        = false;
+    // grab() returns an error instead of blocking while the SDK recovers a
+    // camera in the background — lets our reconnect loop stay responsive
+    // when NvVIC/CMA pressure knocks a camera offline.
+    ip.async_grab_camera_recovery = true;
     ip.input.setFromSerialNumber(ctx.serial_number);
 
     sl::ERROR_CODE ec = ctx.zed.open(ip);
@@ -123,40 +190,130 @@ static bool openAndStream(CameraCtx& ctx)
 }
 
 // ─────────────────────────────────────────────────────────────
+// Tear a camera down (safe to call on an already-closed camera)
+// ─────────────────────────────────────────────────────────────
+static void closeCamera(CameraCtx& ctx)
+{
+    ctx.zed.disableStreaming();
+    ctx.zed.close();
+}
+
+// ─────────────────────────────────────────────────────────────
+// Open a camera, retrying a few times. Used at startup and by the
+// grab loop when a camera has to be rebuilt after dropping off.
+// ─────────────────────────────────────────────────────────────
+static bool openWithRetry(CameraCtx& ctx, int max_attempts, int delay_s)
+{
+    for (int attempt = 1; attempt <= max_attempts && !g_exit; ++attempt)
+    {
+        sdNotify("WATCHDOG=1");  // startup can be slow — keep systemd informed
+        if (attempt > 1)
+        {
+            log("CAM[" + std::to_string(ctx.index) + "] open retry "
+                + std::to_string(attempt) + "/" + std::to_string(max_attempts));
+            std::this_thread::sleep_for(std::chrono::seconds(delay_s));
+        }
+        if (openAndStream(ctx))
+            return true;
+        closeCamera(ctx);  // clean slate before the next attempt
+    }
+    return false;
+}
+
+// ─────────────────────────────────────────────────────────────
 // Per-camera grab loop (runs in its own thread)
 // ─────────────────────────────────────────────────────────────
 static void grabLoop(CameraCtx& ctx)
 {
     ctx.running = true;
+    touch(ctx);
     sl::RuntimeParameters rtp;
     rtp.enable_depth     = false;
     rtp.enable_fill_mode = false;
 
+    auto error_since = std::chrono::steady_clock::time_point{};  // when the current error streak began
+
+    // Close + reopen the camera with exponential backoff until it is back
+    // (or shutdown). Heartbeats keep flowing so the hang watchdog only fires
+    // if open() itself blocks.
+    auto reconnect = [&]()
+    {
+        ctx.reconnecting = true;
+        closeCamera(ctx);
+
+        int backoff_ms = RECONNECT_BACKOFF_MS;
+        while (!g_exit)
+        {
+            touch(ctx);
+            std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
+            touch(ctx);
+            if (openAndStream(ctx))
+            {
+                ++ctx.reconnects;
+                error_since = {};
+                ctx.reconnecting = false;
+                log("CAM[" + std::to_string(ctx.index) + "] Reconnected (reconnect count now "
+                    + std::to_string(ctx.reconnects.load()) + ")");
+                return;
+            }
+            closeCamera(ctx);
+            backoff_ms = std::min(backoff_ms * 2, RECONNECT_BACKOFF_MAX_MS);
+        }
+    };
+
+    // Camera that failed at startup — keep trying in the background
+    if (!ctx.opened)
+    {
+        log("CAM[" + std::to_string(ctx.index) + "] not open — retrying in background");
+        reconnect();
+    }
+
     while (!g_exit)
     {
+        touch(ctx);
         sl::ERROR_CODE ec = ctx.zed.grab(rtp);
+
         if (ec == sl::ERROR_CODE::SUCCESS)
         {
             ++ctx.frames_grabbed;
+            if (error_since != std::chrono::steady_clock::time_point{})
+            {
+                log("CAM[" + std::to_string(ctx.index) + "] Recovered");
+                error_since = {};
+            }
+            continue;
         }
-        else if (ec == sl::ERROR_CODE::END_OF_SVOFILE_REACHED)
-        {
+
+        if (ec == sl::ERROR_CODE::END_OF_SVOFILE_REACHED)
             break;
-        }
-        else
+
+        ++ctx.frames_dropped;
+
+        auto now = std::chrono::steady_clock::now();
+        if (error_since == std::chrono::steady_clock::time_point{})
+            error_since = now;
+
+        // Give the SDK's own background recovery a grace period before we
+        // force a full teardown/reopen of the camera.
+        if (std::chrono::duration_cast<std::chrono::seconds>(now - error_since).count() < GRAB_ERROR_GRACE_S)
         {
-            ++ctx.frames_dropped;
-            // Brief back-off on transient errors
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            continue;
         }
+
+        // Camera is considered lost — tear it down and rebuild it in place
+        log("CAM[" + std::to_string(ctx.index) + "] LOST ("
+            + sl::toString(ec).c_str() + ") — SDK recovery failed for "
+            + std::to_string(GRAB_ERROR_GRACE_S) + "s, reconnecting");
+        reconnect();
     }
 
     log("CAM[" + std::to_string(ctx.index) + "] Stopping — grabbed:"
-        + std::to_string(ctx.frames_grabbed)
-        + " dropped:" + std::to_string(ctx.frames_dropped));
+        + std::to_string(ctx.frames_grabbed.load())
+        + " dropped:" + std::to_string(ctx.frames_dropped.load())
+        + " reconnects:" + std::to_string(ctx.reconnects.load()));
 
-    ctx.zed.disableStreaming();
-    ctx.zed.close();
+    closeCamera(ctx);
     ctx.running = false;
 }
 
@@ -171,7 +328,11 @@ static void printStatus(const std::vector<std::unique_ptr<CameraCtx>>& cameras)
     {
         ss << " CAM" << c->index
            << "(port=" << c->port
-           << " frames=" << c->frames_grabbed << ") |";
+           << " frames=" << c->frames_grabbed.load()
+           << " dropped=" << c->frames_dropped.load()
+           << " reconnects=" << c->reconnects.load()
+           << (c->reconnecting ? " [RECONNECTING]" : "")
+           << ") |";
     }
     log(ss.str());
 }
@@ -225,8 +386,11 @@ int main(int argc, char** argv)
     {
         if (dev_list[i].camera_state != sl::CAMERA_STATE::AVAILABLE)
         {
-            log("Skipping SN:" + std::to_string(dev_list[i].serial_number) + " (not available)");
-            continue;
+            // Don't skip — at boot a camera is often still "not available" for a
+            // few seconds while the GMSL link trains. openWithRetry() will keep
+            // trying; it only truly gives up if the camera stays unavailable.
+            log("SN:" + std::to_string(dev_list[i].serial_number)
+                + " not available yet — will retry");
         }
 
         auto ctx = std::make_unique<CameraCtx>();
@@ -234,15 +398,26 @@ int main(int argc, char** argv)
         ctx->serial_number = dev_list[i].serial_number;
         ctx->port          = base_port + 2 * i;   // each stream needs 2 consecutive ports
 
-        if (openAndStream(*ctx))
+        ctx->opened = openWithRetry(*ctx, OPEN_MAX_ATTEMPTS, OPEN_RETRY_DELAY_S);
+        if (ctx->opened)
         {
-            cameras.push_back(std::move(ctx));
             // Give Jetson NvVIC/CMA allocator time to settle before hitting it again
             std::this_thread::sleep_for(std::chrono::seconds(3));
         }
+        else
+        {
+            // Keep it: its grab thread keeps retrying, so it joins as soon as it comes back
+            log("CAM[" + std::to_string(i) + "] SN:" + std::to_string(ctx->serial_number)
+                + " not open after " + std::to_string(OPEN_MAX_ATTEMPTS)
+                + " attempts — starting without it, will keep retrying");
+        }
+        cameras.push_back(std::move(ctx));
+        sdNotify("WATCHDOG=1");
     }
 
-    if (cameras.empty())
+    bool any_open = std::any_of(cameras.begin(), cameras.end(),
+                                [](const auto& c) { return c->opened; });
+    if (!any_open)
     {
         log("ERROR: Failed to open any camera. Exiting.");
         return EXIT_FAILURE;
@@ -252,18 +427,45 @@ int main(int argc, char** argv)
     log("Receiver command examples:");
     for (const auto& c : cameras)
     {
+        if (!c->opened) continue;
         log("  Camera " + std::to_string(c->index) + ": ./zed_receiver <this-host-ip>:" + std::to_string(c->port));
     }
 
     // ── Spawn grab threads ────────────────────────────────────
     for (auto& c : cameras)
+    {
+        touch(*c);   // arm the hang watchdog before the thread starts
         c->thread = std::thread(grabLoop, std::ref(*c));
+    }
 
-    // ── Main loop: print status every 5 s ────────────────────
+    // ── Main loop: status every 5 s + hang watchdog ──────────
+    sdNotify("READY=1");
     auto last_status = std::chrono::steady_clock::now();
     while (!g_exit)
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+        // Hang watchdog: a grab thread that hasn't moved in HANG_TIMEOUT_S is
+        // blocked inside the SDK. Exit non-zero; systemd restarts the service.
+        bool all_alive = true;
+        for (const auto& c : cameras)
+        {
+            int64_t idle_ms = nowMs() - c->heartbeat_ms.load();
+            if (idle_ms > HANG_TIMEOUT_S * 1000LL)
+            {
+                log("FATAL: CAM[" + std::to_string(c->index) + "] thread stuck for "
+                    + std::to_string(idle_ms / 1000) + "s — restarting process");
+                all_alive = false;
+            }
+        }
+        if (!all_alive)
+        {
+            printStatus(cameras);
+            std::cout.flush();
+            std::_Exit(3);   // threads are blocked in the SDK: don't try to join them
+        }
+        sdNotify("WATCHDOG=1");
+
         auto now = std::chrono::steady_clock::now();
         if (std::chrono::duration_cast<std::chrono::seconds>(now - last_status).count() >= 5)
         {

@@ -30,6 +30,12 @@
 #include <mutex>
 #include <memory>
 #include <cstring>
+#include <algorithm>
+#include <cstdlib>
+#include <cstddef>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 #include <sl/Camera.hpp>
 
@@ -44,6 +50,14 @@ static int    g_rtsp_port   = 8554;
 static int    g_bitrate     = 4000;   // kbps
 static int    g_fps         = 30;
 
+// Resilience tuning — startup retry + per-stream auto-reconnect
+static constexpr int OPEN_MAX_ATTEMPTS        = 5;     // startup connect attempts per stream
+static constexpr int OPEN_RETRY_DELAY_S       = 3;     // wait between startup attempts
+static constexpr int GRAB_ERROR_GRACE_S       = 10;    // let the SDK self-recover this long before we drop and re-open the stream
+static constexpr int RECONNECT_BACKOFF_MS     = 500;   // first wait before a reconnect attempt
+static constexpr int RECONNECT_BACKOFF_MAX_MS = 8000;  // cap for exponential backoff
+static constexpr int HANG_TIMEOUT_S           = 45;    // grab thread stuck this long → restart process
+
 // ─────────────────────────────────────────────────────────────
 // Global shutdown
 // ─────────────────────────────────────────────────────────────
@@ -52,8 +66,34 @@ static GMainLoop*        g_loop = nullptr;
 
 static void sigHandler(int)
 {
+    if (g_exit) _exit(1);   // second signal while shutdown is stuck → leave now
     g_exit = true;
     if (g_loop) g_main_loop_quit(g_loop);
+}
+
+// Minimal sd_notify() (watchdog keep-alive) without libsystemd.
+static void sdNotify(const char* msg)
+{
+    const char* path = std::getenv("NOTIFY_SOCKET");
+    if (!path || !*path) return;
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    size_t len = std::strlen(path);
+    if (len >= sizeof(addr.sun_path)) return;
+    std::memcpy(addr.sun_path, path, len);
+    if (addr.sun_path[0] == '@') addr.sun_path[0] = '\0';
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return;
+    sendto(fd, msg, std::strlen(msg), MSG_NOSIGNAL,
+           reinterpret_cast<sockaddr*>(&addr),
+           static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + len));
+    close(fd);
+}
+
+static int64_t nowMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -86,12 +126,38 @@ struct CameraStream
     int          height{0};
     uint64_t     frames_grabbed{0};
     uint64_t     frames_pushed{0};
+    std::atomic<uint64_t> reconnects{0};
+    std::atomic<bool>     reconnecting{false};
+    bool                  connected{false};      // stream open when the grab thread starts
+    std::atomic<int64_t>  heartbeat_ms{0};       // last time the grab thread made progress
 
     // GStreamer push synchronisation
     std::mutex       gst_mtx;
     GstElement*      appsrc{nullptr};   // protected by gst_mtx
     GstClockTime     pts{0};
+    int              caps_w{0};         // resolution the appsrc caps were set for (0 = not yet)
+    int              caps_h{0};
 };
+
+static void touch(CameraStream& cam) { cam.heartbeat_ms = nowMs(); }
+
+// Set appsrc caps to the stream's current resolution. Done from the grab
+// thread on the first frame, so a camera that connects late (or comes back
+// at a different resolution) still gets correct caps. Caller holds gst_mtx.
+static void ensureCaps(CameraStream& cam)
+{
+    if (!cam.appsrc || (cam.caps_w == cam.width && cam.caps_h == cam.height)) return;
+    GstCaps* caps = gst_caps_new_simple("video/x-raw",
+        "format",    G_TYPE_STRING,   "BGRA",
+        "width",     G_TYPE_INT,      cam.width,
+        "height",    G_TYPE_INT,      cam.height,
+        "framerate", GST_TYPE_FRACTION, g_fps, 1,
+        nullptr);
+    gst_app_src_set_caps(GST_APP_SRC(cam.appsrc), caps);
+    gst_caps_unref(caps);
+    cam.caps_w = cam.width;
+    cam.caps_h = cam.height;
+}
 
 // ─────────────────────────────────────────────────────────────
 // Detect best available H.264 encoder element
@@ -129,6 +195,33 @@ static std::string encoderPipeline(const std::string& encoder, int bitrate_kbps)
 }
 
 // ─────────────────────────────────────────────────────────────
+// Open (or re-open) the ZED network stream for one camera.
+// Used both at startup and by the grab loop after a stream drop.
+// ─────────────────────────────────────────────────────────────
+static bool openStream(CameraStream& cam)
+{
+    sl::InitParameters ip_params;
+    ip_params.input.setFromStream(cam.sender_ip.c_str(),
+                                  static_cast<unsigned short>(cam.sender_port));
+    ip_params.depth_mode  = sl::DEPTH_MODE::NONE;  // no depth needed for re-streaming
+    ip_params.sdk_verbose = false;
+    ip_params.async_grab_camera_recovery = true;   // grab() reports errors instead of blocking during recovery
+
+    sl::ERROR_CODE ec = cam.zed.open(ip_params);
+    if (ec != sl::ERROR_CODE::SUCCESS)
+    {
+        log("CAM[" + std::to_string(cam.index) + "] open failed: "
+            + std::string(sl::toString(ec).c_str()));
+        return false;
+    }
+
+    auto info = cam.zed.getCameraInformation();
+    cam.width  = info.camera_configuration.resolution.width;
+    cam.height = info.camera_configuration.resolution.height;
+    return true;
+}
+
+// ─────────────────────────────────────────────────────────────
 // ZED grab loop — runs in a dedicated thread per camera
 // ─────────────────────────────────────────────────────────────
 static void grabLoop(CameraStream& cam)
@@ -138,14 +231,59 @@ static void grabLoop(CameraStream& cam)
     rtp.enable_fill_mode = false;
 
     sl::Mat left_image;
+    auto error_since = std::chrono::steady_clock::time_point{};
 
     log("CAM[" + std::to_string(cam.index) + "] Grab loop started");
+    touch(cam);
+
+    // Drop the stream and reopen it with exponential backoff until it is back
+    // (or shutdown). Heartbeats keep flowing so the hang watchdog only fires
+    // if open() itself blocks.
+    auto reconnect = [&]()
+    {
+        cam.reconnecting = true;
+        cam.zed.close();
+
+        int backoff_ms = RECONNECT_BACKOFF_MS;
+        while (!g_exit)
+        {
+            touch(cam);
+            std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
+            touch(cam);
+            if (openStream(cam))
+            {
+                ++cam.reconnects;
+                error_since = {};
+                cam.reconnecting = false;
+                log("CAM[" + std::to_string(cam.index) + "] Reconnected — "
+                    + std::to_string(cam.width) + "x" + std::to_string(cam.height));
+                return;
+            }
+            cam.zed.close();
+            backoff_ms = std::min(backoff_ms * 2, RECONNECT_BACKOFF_MAX_MS);
+        }
+    };
+
+    // Sender wasn't reachable at startup — keep trying in the background
+    if (!cam.connected)
+    {
+        log("CAM[" + std::to_string(cam.index) + "] not connected — retrying in background");
+        reconnect();
+    }
 
     while (!g_exit)
     {
+        touch(cam);
         sl::ERROR_CODE ec = cam.zed.grab(rtp);
+
         if (ec == sl::ERROR_CODE::SUCCESS)
         {
+            if (error_since != std::chrono::steady_clock::time_point{})
+            {
+                log("CAM[" + std::to_string(cam.index) + "] Recovered");
+                error_since = {};
+            }
+
             cam.zed.retrieveImage(left_image, sl::VIEW::LEFT, sl::MEM::CPU);
             ++cam.frames_grabbed;
 
@@ -153,6 +291,7 @@ static void grabLoop(CameraStream& cam)
             std::lock_guard<std::mutex> lk(cam.gst_mtx);
             if (cam.appsrc)
             {
+                ensureCaps(cam);
                 int data_size = cam.width * cam.height * 4;  // BGRA
                 auto* src_ptr = left_image.getPtr<sl::uchar1>();
 
@@ -171,19 +310,33 @@ static void grabLoop(CameraStream& cam)
                 if (ret == GST_FLOW_OK)
                     ++cam.frames_pushed;
             }
+            continue;
         }
-        else if (ec == sl::ERROR_CODE::END_OF_SVOFILE_REACHED)
-        {
+
+        if (ec == sl::ERROR_CODE::END_OF_SVOFILE_REACHED)
             break;
-        }
-        else
+
+        auto now = std::chrono::steady_clock::now();
+        if (error_since == std::chrono::steady_clock::time_point{})
+            error_since = now;
+
+        if (std::chrono::duration_cast<std::chrono::seconds>(now - error_since).count() < GRAB_ERROR_GRACE_S)
         {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            continue;
         }
+
+        // Stream is considered lost — drop it and reconnect to the sender
+        log("CAM[" + std::to_string(cam.index) + "] STREAM LOST ("
+            + std::string(sl::toString(ec).c_str()) + ") — no frames for "
+            + std::to_string(GRAB_ERROR_GRACE_S) + "s, reconnecting to "
+            + cam.sender_ip + ":" + std::to_string(cam.sender_port));
+        reconnect();
     }
 
     log("CAM[" + std::to_string(cam.index) + "] Grab loop ended — grabbed:"
-        + std::to_string(cam.frames_grabbed) + " pushed:" + std::to_string(cam.frames_pushed));
+        + std::to_string(cam.frames_grabbed) + " pushed:" + std::to_string(cam.frames_pushed)
+        + " reconnects:" + std::to_string(cam.reconnects.load()));
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -218,16 +371,8 @@ static void onMediaConfigure(GstRTSPMediaFactory* /*factory*/,
         return;
     }
 
-    // Configure appsrc
-    GstCaps* caps = gst_caps_new_simple("video/x-raw",
-        "format",    G_TYPE_STRING,   "BGRA",
-        "width",     G_TYPE_INT,      cam->width,
-        "height",    G_TYPE_INT,      cam->height,
-        "framerate", GST_TYPE_FRACTION, g_fps, 1,
-        nullptr);
-    gst_app_src_set_caps(GST_APP_SRC(appsrc), caps);
-    gst_caps_unref(caps);
-
+    // Caps are set by the grab thread before the first push (ensureCaps), so
+    // a camera that isn't connected yet can still have a client waiting on it.
     g_object_set(G_OBJECT(appsrc),
         "is-live",       TRUE,
         "format",        GST_FORMAT_TIME,
@@ -238,6 +383,7 @@ static void onMediaConfigure(GstRTSPMediaFactory* /*factory*/,
         std::lock_guard<std::mutex> lk(cam->gst_mtx);
         cam->appsrc = appsrc;   // grab loop will start pushing
         cam->pts    = 0;
+        cam->caps_w = cam->caps_h = 0;
     }
 
     // Listen for pipeline teardown
@@ -294,10 +440,34 @@ static gboolean onStatusTimeout(gpointer data)
         ss << " CAM" << c->index
            << "(grabbed=" << c->frames_grabbed
            << " pushed=" << c->frames_pushed
+           << " reconnects=" << c->reconnects.load()
+           << (c->reconnecting ? " [RECONNECTING]" : "")
            << " clients=" << (has_client ? "yes" : "no") << ") |";
     }
     log(ss.str());
     return TRUE;  // keep firing
+}
+
+// ─────────────────────────────────────────────────────────────
+// Hang watchdog (periodic from GLib timeout)
+// ─────────────────────────────────────────────────────────────
+static gboolean onWatchdogTimeout(gpointer data)
+{
+    if (g_exit) return FALSE;
+    auto* cameras = static_cast<std::vector<std::unique_ptr<CameraStream>>*>(data);
+    for (const auto& c : *cameras)
+    {
+        int64_t idle_ms = nowMs() - c->heartbeat_ms.load();
+        if (idle_ms > HANG_TIMEOUT_S * 1000LL)
+        {
+            log("FATAL: CAM[" + std::to_string(c->index) + "] thread stuck for "
+                + std::to_string(idle_ms / 1000) + "s — restarting process");
+            std::cout.flush();
+            std::_Exit(3);   // thread blocked in the SDK: can't join it safely
+        }
+    }
+    sdNotify("WATCHDOG=1");
+    return TRUE;
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -363,33 +533,39 @@ int main(int argc, char** argv)
         cam->sender_port = port;
         cam->mount_point = "/cam" + std::to_string(i);
 
-        sl::InitParameters ip_params;
-        ip_params.input.setFromStream(ip.c_str(), static_cast<unsigned short>(port));
-        ip_params.depth_mode  = sl::DEPTH_MODE::NONE;  // no depth needed for re-streaming
-        ip_params.sdk_verbose = false;
-
         log("CAM[" + std::to_string(i) + "] Connecting to " + ip + ":" + std::to_string(port) + " ...");
 
-        sl::ERROR_CODE ec = cam->zed.open(ip_params);
-        if (ec != sl::ERROR_CODE::SUCCESS)
+        bool connected = false;
+        for (int attempt = 1; attempt <= OPEN_MAX_ATTEMPTS && !connected && !g_exit; ++attempt)
         {
-            log("CAM[" + std::to_string(i) + "] FAILED to connect: "
-                + std::string(sl::toString(ec).c_str()));
-            continue;
+            sdNotify("WATCHDOG=1");
+            if (attempt > 1)
+            {
+                log("CAM[" + std::to_string(i) + "] connect retry "
+                    + std::to_string(attempt) + "/" + std::to_string(OPEN_MAX_ATTEMPTS));
+                std::this_thread::sleep_for(std::chrono::seconds(OPEN_RETRY_DELAY_S));
+            }
+            connected = openStream(*cam);
+            if (!connected) cam->zed.close();
         }
 
-        auto info = cam->zed.getCameraInformation();
-        cam->width  = info.camera_configuration.resolution.width;
-        cam->height = info.camera_configuration.resolution.height;
-
-        log("CAM[" + std::to_string(i) + "] Connected — "
-            + std::to_string(cam->width) + "x" + std::to_string(cam->height)
-            + "  mount:" + cam->mount_point);
+        cam->connected = connected;
+        if (connected)
+            log("CAM[" + std::to_string(i) + "] Connected — "
+                + std::to_string(cam->width) + "x" + std::to_string(cam->height)
+                + "  mount:" + cam->mount_point);
+        else
+            // Keep the mount: the grab thread keeps retrying and the stream
+            // appears on its URL as soon as the sender is reachable.
+            log("CAM[" + std::to_string(i) + "] not connected after "
+                + std::to_string(OPEN_MAX_ATTEMPTS) + " attempts — will keep retrying in background");
 
         cameras.push_back(std::move(cam));
     }
 
-    if (cameras.empty())
+    bool any_connected = std::any_of(cameras.begin(), cameras.end(),
+                                     [](const auto& c) { return c->connected; });
+    if (!any_connected)
     {
         log("ERROR: Could not connect to any ZED sender. Exiting.");
         return 1;
@@ -441,13 +617,21 @@ int main(int argc, char** argv)
 
     // ── Start grab threads ───────────────────────────────────
     for (auto& cam : cameras)
+    {
+        touch(*cam);   // arm the hang watchdog before the thread starts
         cam->grab_thread = std::thread(grabLoop, std::ref(*cam));
+    }
 
     // ── GLib main loop ───────────────────────────────────────
     g_loop = g_main_loop_new(nullptr, FALSE);
 
     // Periodic status printer (every 10 s)
     g_timeout_add_seconds(10, onStatusTimeout, &cameras);
+
+    // Hang watchdog + systemd keep-alive (every 2 s). Runs on the GLib loop,
+    // so a deadlocked main loop also stops the pings and systemd restarts us.
+    g_timeout_add_seconds(2, onWatchdogTimeout, &cameras);
+    sdNotify("READY=1");
 
     log(std::to_string(cameras.size()) + " camera(s) bridging. Press Ctrl+C to stop.");
     g_main_loop_run(g_loop);

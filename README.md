@@ -451,6 +451,60 @@ pkill -f zed_sender && pkill -f ZED && sleep 3
 ./sender/build/zed_sender
 ```
 
+### One camera drops and never comes back / only 3 of 4 start / `failed to pin memory for NvVIC`
+
+Symptom: one camera stops after a while (its `frames=` stops climbing) and only
+a restart brings it back; or the 3rd camera won't open with
+`CAMERA STREAM FAILED TO START`. Kernel log shows
+`Module_id 56 ... failed to pin memory for NvVIC`.
+
+**Primary cause: a stuck camera leaks pinned/CMA memory.** The old grab loop
+spun on `grab()` errors forever; the ZED SDK's NvVIC path leaked pinned buffers
+each iteration (`failed to unpin memory, no such handle being tracked`). Over
+~10 min the CMA pool drains to near zero, after which no camera can recover and
+the next `enableStreaming()` fails. Check while the sender runs:
+
+```bash
+grep Cma /proc/meminfo      # CmaFree collapsing toward 0 = the leak
+```
+
+**Recovery:** reboot to clear the leaked CMA. The current sender/bridge no
+longer spin — they give the SDK 10 s to self-recover a bad camera, then do a
+full close/reopen with backoff (watch for `LOST` / `Reconnected` and
+`reconnects=` in the STATUS line), and retry each camera 5× at startup. With
+that, 4 cameras run with ~184 MB CMA free to spare.
+
+**If NvVIC errors persist (chronic VIC pressure — one camera runs slightly
+slow):**
+
+```bash
+sudo jetson_clocks          # lock EMC/VIC/GPU to max (governor -> performance)
+                            # not persistent across reboot; wrap in a boot unit
+```
+
+Optional extra headroom: add `cma=512M` to the `APPEND` line of the default
+entry in `/boot/extlinux/extlinux.conf` and reboot. Or lower `CAMERA_FPS` to 15
+in [sender/src/main.cpp](sender/src/main.cpp) — keep `RESOLUTION::AUTO`, since
+forcing a lower resolution adds a VIC rescale and makes it worse.
+
+### Automatic recovery (what restarts what)
+
+| Failure | Who handles it | Downtime |
+|---|---|---|
+| One camera returns errors (GMSL glitch, unplug) | grab thread closes + reopens just that camera; others keep streaming | ~10 s + backoff |
+| Camera not available at startup | started without it, retried in the background until it appears | until it appears |
+| Camera thread stuck inside the SDK (no errors, no frames) | process exits after 45 s (`FATAL: ... thread stuck`), systemd restarts it | ~1 min |
+| Main loop deadlocked | systemd watchdog (`WatchdogSec=60`) kills it, then restarts | ~1 min |
+| Crash / any exit | `Restart=always`, no restart limit | ~5 s + camera open |
+| Sender restarted | rtsp-bridge sees the stream drop and reconnects on its own; RTSP clients stay connected | ~10–20 s |
+
+After changing a `.service` file, re-install it:
+
+```bash
+sudo cp zed-sender.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl restart zed-sender
+```
+
 ### Receiver fails to connect
 
 1. Confirm sender is running: `sudo systemctl status zed-sender`

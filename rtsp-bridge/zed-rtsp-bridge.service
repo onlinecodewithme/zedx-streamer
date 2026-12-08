@@ -3,6 +3,9 @@ Description=ZED to RTSP Bridge — re-streams ZED cameras as standard RTSP/H.264
 After=network-online.target
 Wants=network-online.target
 
+# Never stop restarting, however many times it fails in a row
+StartLimitIntervalSec=0
+
 [Service]
 Type=simple
 User=root
@@ -19,8 +22,20 @@ ExecStart=/usr/local/bin/zed_rtsp_bridge \
     192.168.1.110:30004 \
     192.168.1.110:30006
 
-Restart=on-failure
+# Restart on ANY exit — crash, error exit, watchdog kill, or a clean exit
+Restart=always
 RestartSec=5
+
+# Hang detection: the program pings systemd every few seconds while all of its
+# camera threads are making progress. If the pings stop for 60 s (a thread or
+# the main loop is stuck inside the SDK), systemd kills it (SIGABRT) and the
+# Restart= above brings it back. The program also exits by itself (code 3)
+# if a camera thread is stuck for 45 s.
+WatchdogSec=60
+NotifyAccess=main
+
+# Don't let a stuck shutdown block the restart
+TimeoutStopSec=20
 
 # Logging
 StandardOutput=journal
