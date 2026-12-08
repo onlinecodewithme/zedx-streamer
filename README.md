@@ -505,6 +505,63 @@ sudo cp zed-sender.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl restart zed-sender
 ```
 
+### Remote control API (restart cameras from other applications)
+
+The sender serves an HTTP + WebSocket API on port **8091** (`ZED_API_PORT`,
+`0` disables it). If `ZED_API_TOKEN` is set, every call except `/api/health`
+needs `Authorization: Bearer <token>` or `?token=<token>` in the URL.
+
+A camera **restart** is a close + reopen of that camera inside the running
+sender; the other cameras keep streaming. "All" restarts them one at a time,
+3 s apart, so they don't hit NvVIC/CMA together. A **service restart** exits
+the whole process and systemd starts it again (all streams drop briefly).
+
+**HTTP**
+
+| Method | Path | Result |
+|---|---|---|
+| GET  | `/api/health` | `{"ok":true}` (no token needed) |
+| GET  | `/api/status` | uptime, `cma_free_kb`, per camera: `state`, `fps`, `frames`, `dropped`, `reconnects`, `manual_restarts` |
+| POST | `/api/cameras/restart` | restart all cameras → `202` |
+| POST | `/api/cameras/{n}/restart` | restart camera *n* → `202`, or `404` |
+| POST | `/api/service/restart` | exit; systemd restarts the sender → `202` |
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" http://<jetson-ip>:8091/api/cameras/restart
+curl -H "Authorization: Bearer $TOKEN" http://<jetson-ip>:8091/api/status
+```
+
+`202` means the restart has started; watch `state` (`restart_pending` →
+`reconnecting` → `streaming`) in the status or the WebSocket events.
+
+**WebSocket** — `ws://<jetson-ip>:8091/ws?token=<token>`
+
+Every message from the server is `{"topic": ..., "time": <unix ms>, "data": {...}}`:
+
+| topic | when | data |
+|---|---|---|
+| `status` | on connect, then every 5 s | same as `GET /api/status` |
+| `event` | as it happens | `{"camera":n,"serial":...,"event":...,"detail":...}` with event = `restart_requested`, `reconnecting`, `reconnected`, `reconnect_failed`, `grab_error`, `recovered`, `process_stuck` |
+| `reply` | answer to a command | `{"ok":true/false, "op":..., "id":<echoed>, ...}` |
+
+Commands from the client:
+
+```json
+{"op": "restart", "camera": "all", "id": 1}
+{"op": "restart", "camera": 2}
+{"op": "status"}
+{"op": "restart_service"}
+{"op": "ping"}
+```
+
+```python
+import websocket, json   # pip install websocket-client
+ws = websocket.create_connection("ws://<jetson-ip>:8091/ws?token=TOKEN")
+ws.send(json.dumps({"op": "restart", "camera": "all"}))
+while True:
+    print(json.loads(ws.recv()))
+```
+
 ### Receiver fails to connect
 
 1. Confirm sender is running: `sudo systemctl status zed-sender`

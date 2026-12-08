@@ -32,7 +32,12 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <fstream>
+
 #include <sl/Camera.hpp>
+#include <nlohmann/json.hpp>
+
+#include "control_api.hpp"
 
 // ─────────────────────────────────────────────────────────────
 // Configuration — edit these to match your setup
@@ -59,11 +64,22 @@ static constexpr int RECONNECT_BACKOFF_MAX_MS = 8000;  // cap for exponential ba
 // the SDK (grab()/open() blocked). A thread can't be killed safely, so the
 // whole process exits and systemd restarts it cleanly.
 static constexpr int HANG_TIMEOUT_S           = 45;
+static constexpr int OPEN_SETTLE_S            = 3;     // pause after an open before the next camera may open
+
+// ─────────────────────────────────────────────────────────────
+// Remote control API (HTTP + WebSocket) — see control_api.hpp
+//   ZED_API_PORT   port to listen on (default 8091, 0 = disabled)
+//   ZED_API_TOKEN  if set, required as "Bearer <token>" or ?token=<token>
+// ─────────────────────────────────────────────────────────────
+static constexpr int DEFAULT_API_PORT         = 8091;
 
 // ─────────────────────────────────────────────────────────────
 // Global shutdown flag
 // ─────────────────────────────────────────────────────────────
 static std::atomic<bool> g_exit{false};
+
+static std::atomic<bool> g_restart_process{false};  // exit was asked for via the API
+static ControlApi*       g_api = nullptr;          // set while the API is running
 
 static void sigHandler(int)
 {
@@ -132,9 +148,38 @@ struct CameraCtx
     std::atomic<uint64_t> reconnects{0};
     bool             opened{false};       // camera open when the grab thread starts
     std::atomic<int64_t> heartbeat_ms{0}; // last time the grab thread made progress
+    std::atomic<bool>    restart_requested{false};  // set by the control API
+    std::atomic<uint64_t> manual_restarts{0};
+    std::atomic<float>   fps{0.f};        // measured over the last status interval
+    uint64_t             last_frames{0};  // main thread only, for fps
 };
 
+// Push a camera event to WebSocket clients (no-op if the API is off)
+static void emitEvent(const CameraCtx& ctx, const std::string& event, const std::string& detail = "")
+{
+    if (!g_api) return;
+    nlohmann::json e = {{"camera", ctx.index}, {"serial", ctx.serial_number}, {"event", event}};
+    if (!detail.empty()) e["detail"] = detail;
+    g_api->publish("event", std::move(e));
+}
+
+// Camera opens are serialised across threads: several simultaneous open()
+// calls hit NvVIC/CMA at once — the same reason startup opens them 3 s apart.
+// Spins with try_lock so the waiting thread keeps its heartbeat alive.
+static std::mutex g_openMtx;
+
 static void touch(CameraCtx& ctx) { ctx.heartbeat_ms = nowMs(); }
+
+static bool lockOpen(CameraCtx& ctx)   // false on shutdown
+{
+    while (!g_exit)
+    {
+        if (g_openMtx.try_lock()) return true;
+        touch(ctx);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return false;
+}
 
 // ─────────────────────────────────────────────────────────────
 // Open a single camera and enable streaming
@@ -236,9 +281,10 @@ static void grabLoop(CameraCtx& ctx)
     // Close + reopen the camera with exponential backoff until it is back
     // (or shutdown). Heartbeats keep flowing so the hang watchdog only fires
     // if open() itself blocks.
-    auto reconnect = [&]()
+    auto reconnect = [&](const std::string& reason)
     {
         ctx.reconnecting = true;
+        emitEvent(ctx, "reconnecting", reason);
         closeCamera(ctx);
 
         int backoff_ms = RECONNECT_BACKOFF_MS;
@@ -246,17 +292,33 @@ static void grabLoop(CameraCtx& ctx)
         {
             touch(ctx);
             std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
+            if (!lockOpen(ctx)) return;
             touch(ctx);
-            if (openAndStream(ctx))
+            bool ok = openAndStream(ctx);
+            if (ok)
+            {
+                // Let NvVIC/CMA settle before another camera may open
+                for (int i = 0; i < OPEN_SETTLE_S * 10 && !g_exit; ++i)
+                {
+                    touch(ctx);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+            }
+            g_openMtx.unlock();
+
+            if (ok)
             {
                 ++ctx.reconnects;
                 error_since = {};
+                ctx.restart_requested = false;   // a request made meanwhile is now satisfied
                 ctx.reconnecting = false;
                 log("CAM[" + std::to_string(ctx.index) + "] Reconnected (reconnect count now "
                     + std::to_string(ctx.reconnects.load()) + ")");
+                emitEvent(ctx, "reconnected");
                 return;
             }
             closeCamera(ctx);
+            emitEvent(ctx, "reconnect_failed", "retrying in " + std::to_string(std::min(backoff_ms * 2, RECONNECT_BACKOFF_MAX_MS)) + " ms");
             backoff_ms = std::min(backoff_ms * 2, RECONNECT_BACKOFF_MAX_MS);
         }
     };
@@ -265,12 +327,21 @@ static void grabLoop(CameraCtx& ctx)
     if (!ctx.opened)
     {
         log("CAM[" + std::to_string(ctx.index) + "] not open — retrying in background");
-        reconnect();
+        reconnect("not open at startup");
     }
 
     while (!g_exit)
     {
         touch(ctx);
+
+        if (ctx.restart_requested.exchange(false))
+        {
+            ++ctx.manual_restarts;
+            log("CAM[" + std::to_string(ctx.index) + "] Manual restart requested via API");
+            reconnect("manual restart");
+            continue;
+        }
+
         sl::ERROR_CODE ec = ctx.zed.grab(rtp);
 
         if (ec == sl::ERROR_CODE::SUCCESS)
@@ -279,6 +350,7 @@ static void grabLoop(CameraCtx& ctx)
             if (error_since != std::chrono::steady_clock::time_point{})
             {
                 log("CAM[" + std::to_string(ctx.index) + "] Recovered");
+                emitEvent(ctx, "recovered");
                 error_since = {};
             }
             continue;
@@ -291,7 +363,10 @@ static void grabLoop(CameraCtx& ctx)
 
         auto now = std::chrono::steady_clock::now();
         if (error_since == std::chrono::steady_clock::time_point{})
+        {
             error_since = now;
+            emitEvent(ctx, "grab_error", sl::toString(ec).c_str());
+        }
 
         // Give the SDK's own background recovery a grace period before we
         // force a full teardown/reopen of the camera.
@@ -305,7 +380,7 @@ static void grabLoop(CameraCtx& ctx)
         log("CAM[" + std::to_string(ctx.index) + "] LOST ("
             + sl::toString(ec).c_str() + ") — SDK recovery failed for "
             + std::to_string(GRAB_ERROR_GRACE_S) + "s, reconnecting");
-        reconnect();
+        reconnect(std::string("lost: ") + sl::toString(ec).c_str());
     }
 
     log("CAM[" + std::to_string(ctx.index) + "] Stopping — grabbed:"
@@ -331,10 +406,54 @@ static void printStatus(const std::vector<std::unique_ptr<CameraCtx>>& cameras)
            << " frames=" << c->frames_grabbed.load()
            << " dropped=" << c->frames_dropped.load()
            << " reconnects=" << c->reconnects.load()
+           << " fps=" << std::fixed << std::setprecision(1) << c->fps.load()
            << (c->reconnecting ? " [RECONNECTING]" : "")
            << ") |";
     }
     log(ss.str());
+}
+
+// ─────────────────────────────────────────────────────────────
+// Status document for the control API
+// ─────────────────────────────────────────────────────────────
+static long readCmaFreeKb()
+{
+    std::ifstream f("/proc/meminfo");
+    std::string key;
+    long val = -1;
+    while (f >> key)
+    {
+        if (key == "CmaFree:") { f >> val; return val; }
+        f.ignore(256, '\n');
+    }
+    return -1;
+}
+
+static nlohmann::json statusJson(const std::vector<std::unique_ptr<CameraCtx>>& cameras,
+                                 std::chrono::steady_clock::time_point started)
+{
+    nlohmann::json cams = nlohmann::json::array();
+    for (const auto& c : cameras)
+    {
+        cams.push_back({
+            {"index",           c->index},
+            {"serial",          c->serial_number},
+            {"port",            c->port},
+            {"state",           c->reconnecting ? "reconnecting"
+                              : c->restart_requested ? "restart_pending" : "streaming"},
+            {"fps",             c->fps.load()},
+            {"frames",          c->frames_grabbed.load()},
+            {"dropped",         c->frames_dropped.load()},
+            {"reconnects",      c->reconnects.load()},
+            {"manual_restarts", c->manual_restarts.load()},
+        });
+    }
+    return {
+        {"uptime_s",    std::chrono::duration_cast<std::chrono::seconds>(
+                            std::chrono::steady_clock::now() - started).count()},
+        {"cma_free_kb", readCmaFreeKb()},
+        {"cameras",     cams},
+    };
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -346,6 +465,7 @@ int main(int argc, char** argv)
     std::signal(SIGTERM, sigHandler);
 
     log("=== ZED Multi-Camera Network Streamer (Sender) ===");
+    const auto started = std::chrono::steady_clock::now();
 
     // ── Discover cameras ──────────────────────────────────────
     auto dev_list = sl::Camera::getDeviceList();
@@ -431,6 +551,49 @@ int main(int argc, char** argv)
         log("  Camera " + std::to_string(c->index) + ": ./zed_receiver <this-host-ip>:" + std::to_string(c->port));
     }
 
+    // ── Remote control API ───────────────────────────────────
+    int api_port = DEFAULT_API_PORT;
+    if (const char* e = std::getenv("ZED_API_PORT")) api_port = std::atoi(e);
+    std::string api_token = std::getenv("ZED_API_TOKEN") ? std::getenv("ZED_API_TOKEN") : "";
+
+    ControlApiHooks hooks;
+    hooks.log    = [](const std::string& m) { log(m); };
+    hooks.status = [&cameras, started] { return statusJson(cameras, started); };
+    hooks.restartCamera = [&cameras](int idx) {
+        bool found = false;
+        for (auto& c : cameras)
+        {
+            if (idx >= 0 && c->index != idx) continue;
+            c->restart_requested = true;
+            emitEvent(*c, "restart_requested");
+            found = true;
+        }
+        if (found)
+            log(std::string("API: restart requested for ")
+                + (idx < 0 ? "all cameras" : "CAM[" + std::to_string(idx) + "]"));
+        return found;
+    };
+    hooks.restartProcess = [] {
+        log("API: process restart requested — exiting (systemd restarts the service)");
+        g_restart_process = true;
+        g_exit = true;
+    };
+
+    std::unique_ptr<ControlApi> api;
+    if (api_port > 0)
+    {
+        api = std::make_unique<ControlApi>(api_port, api_token, hooks);
+        if (api->start())
+        {
+            g_api = api.get();
+            log("Control API on port " + std::to_string(api_port)
+                + "  (HTTP /api/..., WebSocket /ws)"
+                + (api_token.empty() ? "  — WARNING: no ZED_API_TOKEN set, anyone on the network can restart cameras" : "  — token required"));
+        }
+        else
+            api.reset();   // keep streaming without it
+    }
+
     // ── Spawn grab threads ────────────────────────────────────
     for (auto& c : cameras)
     {
@@ -460,6 +623,7 @@ int main(int argc, char** argv)
         }
         if (!all_alive)
         {
+            if (g_api) g_api->publish("event", {{"event", "process_stuck"}});
             printStatus(cameras);
             std::cout.flush();
             std::_Exit(3);   // threads are blocked in the SDK: don't try to join them
@@ -467,9 +631,17 @@ int main(int argc, char** argv)
         sdNotify("WATCHDOG=1");
 
         auto now = std::chrono::steady_clock::now();
-        if (std::chrono::duration_cast<std::chrono::seconds>(now - last_status).count() >= 5)
+        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_status).count();
+        if (elapsed_ms >= 5000)
         {
+            for (auto& c : cameras)
+            {
+                uint64_t f = c->frames_grabbed.load();
+                c->fps = static_cast<float>((f - c->last_frames) * 1000.0 / elapsed_ms);
+                c->last_frames = f;
+            }
             printStatus(cameras);
+            if (g_api) g_api->publish("status", statusJson(cameras, started));
             last_status = now;
         }
     }
@@ -480,6 +652,14 @@ int main(int argc, char** argv)
         if (c->thread.joinable())
             c->thread.join();
 
+    g_api = nullptr;
+    if (api) api->stop();
+
+    if (g_restart_process)
+    {
+        log("All cameras stopped — exiting for restart requested via API.");
+        return 75;   // any exit restarts under Restart=always; distinct code for the logs
+    }
     log("All cameras stopped. Goodbye.");
     return EXIT_SUCCESS;
 }

@@ -46,5 +46,10 @@ SyslogIdentifier=zed-sender
 Environment="PATH=/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 Environment="LD_LIBRARY_PATH=/usr/local/zed/lib:/usr/local/cuda/lib64"
 
+# Remote control API (HTTP + WebSocket, see README "Remote control API").
+# Set a token so only your applications can restart cameras.
+Environment="ZED_API_PORT=8091"
+#Environment="ZED_API_TOKEN=change-me"
+
 [Install]
 WantedBy=multi-user.target
